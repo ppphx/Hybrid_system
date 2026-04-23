@@ -1,0 +1,466 @@
+import pandas as pd
+import numpy as np
+from scipy.sparse import csr_matrix
+from sklearn.metrics.pairwise import cosine_similarity
+import warnings
+warnings.filterwarnings('ignore')
+
+# 0. ЗАГРУЗКА И ПРЕДОБРАБОТКА ДАННЫХ
+
+def load_and_preprocess_data(filepath='steam_reco_interactions_clean.csv'):
+    print("Загрузка данных")
+    try:
+        df = pd.read_csv(filepath)
+    except Exception as e:
+        print(f"Ошибка загрузки файла: {e}")
+        return None
+
+    required_cols = ['user_id', 'game_id', 'y_recommended', 'game_name']
+    if not all(col in df.columns for col in required_cols):
+        raise ValueError(f"В датасете отсутствуют необходимые колонки. Найдены: {df.columns.tolist()}")
+
+    # Агрегация
+    df_agg = df.groupby(['user_id', 'game_id']).agg(
+        y_recommended=('y_recommended', 'mean'),
+        game_name=('game_name', 'first')
+    ).reset_index()
+
+    print(f"Размер данных после агрегации: {df_agg.shape[0]}")
+    print(f"Уникальных пользователей: {df_agg['user_id'].nunique()}")
+    print(f"Уникальных игр: {df_agg['game_id'].nunique()}")
+
+    # Маппинг
+    users = df_agg['user_id'].unique()
+    items = df_agg['game_id'].unique()
+    
+    user2idx = {u: i for i, u in enumerate(users)}
+    item2idx = {it: i for i, it in enumerate(items)}
+    idx2item = {i: it for it, i in item2idx.items()}
+    game_id_to_name = dict(zip(df_agg['game_id'], df_agg['game_name']))
+    
+    df_agg['u_idx'] = df_agg['user_id'].map(user2idx)
+    df_agg['i_idx'] = df_agg['game_id'].map(item2idx)
+    
+    n_users = len(users)
+    n_items = len(items)
+    
+    return df_agg, user2idx, item2idx, idx2item, game_id_to_name, n_users, n_items
+
+# 1. РАЗБИЕНИЕ НА TRAIN/TEST
+
+def split_data(df, test_size=0.2, seed=42):
+    np.random.seed(seed)
+    train_rows = []
+    test_rows = []
+    
+    grouped = df.groupby('user_id')
+    
+    for user_id, group in grouped:
+        if len(group) < 2:
+            train_rows.append(group)
+            continue
+        
+        shuffled = group.sample(frac=1, random_state=seed)
+        split_point = int(np.ceil(len(shuffled) * (1 - test_size)))
+        
+        train_rows.append(shuffled.iloc[:split_point])
+        test_rows.append(shuffled.iloc[split_point:])
+        
+    train_df = pd.concat(train_rows).reset_index(drop=True)
+    test_df = pd.concat(test_rows).reset_index(drop=True)
+    
+    print(f"Train size: {len(train_df)}, Test size: {len(test_df)}")
+    return train_df, test_df
+
+# 2. МОДЕЛЬ РЕКОМЕНДАЦИЙ ГИБРИД
+
+class HybridRecommender:
+    def __init__(self, train_df, n_users, n_items, item2idx, idx2item, game_id_to_name):
+        self.n_users = n_users
+        self.n_items = n_items
+        self.item2idx = item2idx
+        self.idx2item = idx2item
+        self.game_id_to_name = game_id_to_name
+        
+        self.R_train = csr_matrix(
+            (train_df['y_recommended'].values, (train_df['u_idx'].values, train_df['i_idx'].values)),
+            shape=(n_users, n_items)
+        )
+        
+        self.R_binary = csr_matrix(
+            (np.ones_like(train_df['y_recommended'].values), (train_df['u_idx'].values, train_df['i_idx'].values)),
+            shape=(n_users, n_items)
+        )
+        
+        sums = np.array(self.R_train.sum(axis=1)).flatten()
+        counts = np.array(self.R_binary.sum(axis=1)).flatten()
+        counts[counts == 0] = 1
+        self.user_means = sums / counts
+
+    def compute_similarities(self, k_neighbors=50):
+        print(f"Вычисление сходств (k={k_neighbors})...")
+        
+        # User-User Similarity
+        R_dense = self.R_train.toarray()
+        R_centered = R_dense - self.user_means.reshape(-1, 1)
+        mask = self.R_binary.toarray()
+        R_centered = R_centered * mask
+        
+        self.user_sim = cosine_similarity(R_centered)
+        np.fill_diagonal(self.user_sim, 0)
+        
+        # Item-Item Similarity
+        self.item_sim = cosine_similarity(self.R_train.T)
+        np.fill_diagonal(self.item_sim, 0)
+        
+        self.k_neighbors = k_neighbors
+        print("Сходства вычислены.")
+
+    def get_user_based_scores(self, user_idx):
+        sim_scores = self.user_sim[user_idx]
+        neighbor_indices = np.argpartition(sim_scores, -self.k_neighbors)[-self.k_neighbors:]
+        neighbor_sims = sim_scores[neighbor_indices]
+        
+        valid_mask = neighbor_sims > 0.01
+        neighbor_indices = neighbor_indices[valid_mask]
+        neighbor_sims = neighbor_sims[valid_mask]
+        
+        if len(neighbor_indices) == 0:
+            return np.zeros(self.n_items)
+            
+        neighbor_ratings = self.R_train[neighbor_indices].toarray()
+        neighbor_means = self.user_means[neighbor_indices]
+        
+        neighbor_diffs = neighbor_ratings - neighbor_means.reshape(-1, 1)
+        weighted_diffs = neighbor_sims.dot(neighbor_diffs)
+        sim_sum = np.abs(neighbor_sims).dot(np.ones_like(neighbor_diffs))
+        sim_sum[sim_sum < 1e-9] = 1e-9
+        
+        preds = self.user_means[user_idx] + (weighted_diffs / sim_sum)
+        
+        viewed = self.R_binary[user_idx].toarray().flatten()
+        preds[viewed > 0] = -np.inf
+        
+        return preds
+
+    def get_item_based_scores(self, user_idx):
+        user_items = self.R_train[user_idx].nonzero()[1]
+        user_ratings = self.R_train[user_idx].toarray().flatten()
+        
+        if len(user_items) == 0:
+            return np.zeros(self.n_items)
+            
+        total_scores = np.zeros(self.n_items)
+        total_weights = np.zeros(self.n_items)
+        
+        for item_idx in user_items:
+            rating = user_ratings[item_idx]
+            sims = self.item_sim[item_idx]
+            
+            top_k_items = np.argpartition(sims, -self.k_neighbors)[-self.k_neighbors:]
+            top_k_sims = sims[top_k_items]
+            
+            valid = top_k_sims > 0.01
+            top_k_items = top_k_items[valid]
+            top_k_sims = top_k_sims[valid]
+            
+            if len(top_k_items) == 0: continue
+            
+            total_scores[top_k_items] += top_k_sims * rating
+            total_weights[top_k_items] += np.abs(top_k_sims)
+            
+        total_weights[total_weights < 1e-9] = 1e-9
+        final_scores = total_scores / total_weights
+        
+        viewed = self.R_binary[user_idx].toarray().flatten()
+        final_scores[viewed > 0] = -np.inf
+        
+        return final_scores
+
+    def get_hybrid_recommendations(self, user_idx, top_n=10, alpha=0.5, boost_factor=1.2):
+        scores_user = self.get_user_based_scores(user_idx)
+        scores_item = self.get_item_based_scores(user_idx)
+        
+        max_u = np.max(scores_user[scores_user != -np.inf]) if np.any(scores_user != -np.inf) else 1
+        max_i = np.max(scores_item[scores_item != -np.inf]) if np.any(scores_item != -np.inf) else 1
+        
+        if max_u <= 0: max_u = 1
+        if max_i <= 0: max_i = 1
+        
+        norm_u = np.where(scores_user == -np.inf, 0, scores_user / max_u)
+        norm_i = np.where(scores_item == -np.inf, 0, scores_item / max_i)
+        
+        hybrid_scores = alpha * norm_u + (1 - alpha) * norm_i
+        
+        mask_intersection = (scores_user > -np.inf) & (scores_item > -np.inf)
+        hybrid_scores[mask_intersection] *= boost_factor
+        
+        top_indices = np.argpartition(hybrid_scores, -top_n)[-top_n:]
+        top_scores = hybrid_scores[top_indices]
+        
+        sorted_order = np.argsort(top_scores)[::-1]
+        final_items_idx = top_indices[sorted_order]
+        final_scores = top_scores[sorted_order]
+        
+        recs = []
+        for idx, score in zip(final_items_idx, final_scores):
+            if score > 0:
+                game_id = self.idx2item[idx]
+                game_name = self.game_id_to_name.get(game_id, "Unknown Game")
+                recs.append((game_id, game_name, score))
+                
+        return recs[:top_n]
+
+# 3. МЕТРИКИ
+
+def calculate_metrics(model, test_df, user2idx, top_n=10):
+    precisions = []
+    recalls = []
+    hit_rates = []
+    ndcgs = []
+    
+    rmse_errors = []
+    mae_errors = []
+    
+    test_grouped = test_df.groupby('user_id')['game_id'].apply(set).to_dict()
+    test_ratings_dict = {}
+    for _, row in test_df.iterrows():
+        uid = row['user_id']
+        gid = row['game_id']
+        if uid not in test_ratings_dict:
+            test_ratings_dict[uid] = {}
+        test_ratings_dict[uid][gid] = row['y_recommended']
+
+    for user_id, ground_truth_items in test_grouped.items():
+        if user_id not in user2idx:
+            continue
+        user_idx = user2idx[user_id]
+        
+        recs = model.get_hybrid_recommendations(user_idx, top_n=top_n)
+        if not recs:
+            continue
+            
+        rec_game_ids = [item[0] for item in recs]
+        rec_scores_dict = {item[0]: item[2] for item in recs}
+        
+        rec_set = set(rec_game_ids)
+        n_hits = len(rec_set & ground_truth_items)
+        
+        precisions.append(n_hits / top_n)
+        recalls.append(n_hits / len(ground_truth_items) if len(ground_truth_items) > 0 else 0)
+        hit_rates.append(1 if n_hits > 0 else 0)
+        
+        dcg = 0.0
+        for rank, game_id in enumerate(rec_game_ids):
+            if game_id in ground_truth_items:
+                dcg += 1.0 / np.log2(rank + 2)
+        
+        idcg = 0.0
+        n_rel = min(len(ground_truth_items), top_n)
+        for i in range(n_rel):
+            idcg += 1.0 / np.log2(i + 2)
+            
+        ndcg = dcg / idcg if idcg > 0 else 0
+        ndcgs.append(ndcg)
+        
+        for game_id in rec_game_ids:
+            if game_id in test_ratings_dict.get(user_id, {}):
+                true_rating = test_ratings_dict[user_id][game_id]
+                pred_rating = rec_scores_dict[game_id]
+                pred_rating_clipped = np.clip(pred_rating, 0, 1)
+                
+                rmse_errors.append((true_rating - pred_rating_clipped) ** 2)
+                mae_errors.append(abs(true_rating - pred_rating_clipped))
+
+    return {
+        'Precision@K': np.mean(precisions) if precisions else 0,
+        'Recall@K': np.mean(recalls) if recalls else 0,
+        'HitRate@K': np.mean(hit_rates) if hit_rates else 0,
+        'NDCG@K': np.mean(ndcgs) if ndcgs else 0,
+        'RMSE': np.sqrt(np.mean(rmse_errors)) if rmse_errors else 0,
+        'MAE': np.mean(mae_errors) if mae_errors else 0
+    }
+
+# 4. ИССЛЕДОВАНИЯ
+
+def research_active_inactive(model, test_df, user2idx, top_n=10):
+    print("\nИсследование: Активные vs Неактивные пользователи")
+    train_counts = model.R_binary.sum(axis=1).A1
+    user_ids_arr = list(user2idx.keys())
+    
+    user_stats = pd.DataFrame({
+        'user_id': user_ids_arr,
+        'count': [train_counts[user2idx[u]] for u in user_ids_arr]
+    })
+    
+    threshold_low = user_stats['count'].quantile(0.1)
+    threshold_high = user_stats['count'].quantile(0.9)
+    
+    inactive_users = user_stats[user_stats['count'] <= threshold_low]['user_id'].tolist()
+    active_users = user_stats[user_stats['count'] >= threshold_high]['user_id'].tolist()
+    
+    test_inactive = test_df[test_df['user_id'].isin(inactive_users)]
+    test_active = test_df[test_df['user_id'].isin(active_users)]
+    
+    if len(test_inactive) > 0:
+        metrics_in = calculate_metrics(model, test_inactive, user2idx, top_n=top_n)
+        print(f"Неактивные (<= {threshold_low}): P@K={metrics_in['Precision@K']:.4f}, HR@K={metrics_in['HitRate@K']:.4f}")
+    else:
+        print("Нет неактивных в тесте.")
+        
+    if len(test_active) > 0:
+        metrics_act = calculate_metrics(model, test_active, user2idx, top_n=top_n)
+        print(f"Активные (>= {threshold_high}): P@K={metrics_act['Precision@K']:.4f}, HR@K={metrics_act['HitRate@K']:.4f}")
+    else:
+        print("Нет активных в тесте.")
+
+def research_cold_start(model, test_df, user2idx, top_n=10):
+    print("\nИсследование: Холодный старт")
+    train_counts = model.R_binary.sum(axis=1).A1
+    user_ids_arr = list(user2idx.keys())
+    
+    user_stats = pd.DataFrame({
+        'user_id': user_ids_arr,
+        'count': [train_counts[user2idx[u]] for u in user_ids_arr]
+    })
+    
+    min_count = user_stats['count'].min()
+    cold_users = user_stats[user_stats['count'] == min_count]['user_id'].tolist()
+    
+    test_cold = test_df[test_df['user_id'].isin(cold_users)]
+    
+    if len(test_cold) > 0:
+        metrics_cold = calculate_metrics(model, test_cold, user2idx, top_n=top_n)
+        print(f"Cold Start ({min_count} оценок): P@K={metrics_cold['Precision@K']:.4f}, HR@K={metrics_cold['HitRate@K']:.4f}")
+    else:
+        print("Нет холодных пользователей в тесте.")
+
+# 5. ГЛАВНЫЙ СКРИПТ С ПОДБОРОМ ГИПЕРПАРАМЕТРОВ
+
+def main():
+    # 1. Загрузка
+    data = load_and_preprocess_data('steam_reco_interactions_clean.csv')
+    if data is None: return
+    
+    df, user2idx, item2idx, idx2item, game_id_to_name, n_users, n_items = data
+    
+    # 2. Разбиение
+    train_df, test_df = split_data(df, test_size=0.2)
+    
+    TOP_N = 10
+    
+    # 3. Эксперимент с гиперпараметрами
+    k_values = [10, 30, 50]       # Количество соседей
+    alpha_values = [0.3, 0.5, 0.7] # Вес User-Based (0.3 - больше Item, 0.7 - больше User)
+    
+    results = []
+    
+    print()
+    print("ЗАПУСК ЭКСПЕРИМЕНТА С ГИПЕРПАРАМЕТРАМИ")
+    print()
+    
+    for k in k_values:
+        # Инициализируем модель один раз для каждого K, так как пересчет сходств дорогой
+        model = HybridRecommender(train_df, n_users, n_items, item2idx, idx2item, game_id_to_name)
+        model.compute_similarities(k_neighbors=k)
+        
+        for alpha in alpha_values:
+            print(f"\nТестирование: k={k}, alpha={alpha}")
+            
+            metrics = calculate_metrics(model, test_df, user2idx, top_n=TOP_N)
+
+            precisions, recalls, hit_rates, ndcgs = [], [], [], []
+            rmse_errs, mae_errs = [], []
+            
+            test_grouped = test_df.groupby('user_id')['game_id'].apply(set).to_dict()
+            test_ratings_dict = {}
+            for _, row in test_df.iterrows():
+                uid, gid = row['user_id'], row['game_id']
+                test_ratings_dict.setdefault(uid, {})[gid] = row['y_recommended']
+
+            for user_id, gt_items in test_grouped.items():
+                if user_id not in user2idx: continue
+                u_idx = user2idx[user_id]
+                
+                recs = model.get_hybrid_recommendations(u_idx, top_n=TOP_N, alpha=alpha)
+                if not recs: continue
+                
+                rec_ids = [r[0] for r in recs]
+                rec_scores = {r[0]: r[2] for r in recs}
+                rec_set = set(rec_ids)
+                
+                hits = len(rec_set & gt_items)
+                precisions.append(hits / TOP_N)
+                recalls.append(hits / len(gt_items) if gt_items else 0)
+                hit_rates.append(1 if hits > 0 else 0)
+                
+                # NDCG
+                dcg = sum(1.0 / np.log2(rank + 2) for rank, gid in enumerate(rec_ids) if gid in gt_items)
+                n_rel = min(len(gt_items), TOP_N)
+                idcg = sum(1.0 / np.log2(i + 2) for i in range(n_rel))
+                ndcgs.append(dcg / idcg if idcg > 0 else 0)
+                
+                # RMSE/MAE
+                for gid in rec_ids:
+                    if gid in test_ratings_dict.get(user_id, {}):
+                        true_r = test_ratings_dict[user_id][gid]
+                        pred_r = np.clip(rec_scores[gid], 0, 1)
+                        rmse_errs.append((true_r - pred_r)**2)
+                        mae_errs.append(abs(true_r - pred_r))
+            
+            current_metrics = {
+                'k': k,
+                'alpha': alpha,
+                'Precision@K': np.mean(precisions) if precisions else 0,
+                'Recall@K': np.mean(recalls) if recalls else 0,
+                'HitRate@K': np.mean(hit_rates) if hit_rates else 0,
+                'NDCG@K': np.mean(ndcgs) if ndcgs else 0,
+                'RMSE': np.sqrt(np.mean(rmse_errs)) if rmse_errs else 0,
+                'MAE': np.mean(mae_errs) if mae_errs else 0
+            }
+            results.append(current_metrics)
+            print(f"  P@{TOP_N}: {current_metrics['Precision@K']:.4f}, HR@{TOP_N}: {current_metrics['HitRate@K']:.4f}, RMSE: {current_metrics['RMSE']:.4f}")
+
+    # Вывод таблицы результатов
+    results_df = pd.DataFrame(results)
+    print()
+    print("СВОДНАЯ ТАБЛИЦА РЕЗУЛЬТАТОВ")
+    print()
+    print(results_df.to_string(index=False))
+    
+    # Находим лучшую конфигурацию по HitRate
+    best_idx = results_df['HitRate@K'].idxmax()
+    best_config = results_df.loc[best_idx]
+    print(f"\nЛучшая конфигурация по HitRate@{TOP_N}: k={int(best_config['k'])}, alpha={best_config['alpha']}")
+    
+    # 4. Финальные исследования на лучшей модели
+    print()
+    print("ФИНАЛЬНЫЕ ИССЛЕДОВАНИЯ (на лучшей модели)")
+    print()
+    
+    # Переобучаем модель с лучшими параметрами (хотя сходства уже посчитаны, но для чистоты)
+    best_k = int(best_config['k'])
+    best_alpha = best_config['alpha']
+    
+    final_model = HybridRecommender(train_df, n_users, n_items, item2idx, idx2item, game_id_to_name)
+    final_model.compute_similarities(k_neighbors=best_k)
+    
+    research_active_inactive(final_model, test_df, user2idx, top_n=TOP_N)
+    research_cold_start(final_model, test_df, user2idx, top_n=TOP_N)
+    
+    # 5. Пример рекомендаций
+    print("\nПример рекомендаций для пользователя")
+    sample_user_id = train_df['user_id'].iloc[0]
+    sample_user_idx = user2idx[sample_user_id]
+    
+    recs = final_model.get_hybrid_recommendations(sample_user_idx, top_n=10, alpha=best_alpha)
+    
+    print(f"Пользователь: {sample_user_id} (Config: k={best_k}, alpha={best_alpha})")
+    print(f"{'Rank':<5} | {'Game ID':<10} | {'Game Name':<40} | {'Score':<6}")
+    print("-" * 70)
+    for rank, (game_id, game_name, score) in enumerate(recs, 1):
+        display_name = (game_name[:37] + '...') if len(game_name) > 40 else game_name
+        print(f"{rank:<5} | {str(game_id):<10} | {display_name:<40} | {score:.4f}")
+
+if __name__ == "__main__":
+    main()
